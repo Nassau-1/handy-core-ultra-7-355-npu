@@ -1170,8 +1170,8 @@ impl ModelManager {
                  "Nemotron 3.5 · Intel NPU (pilot)",
                  "Local NPU dictation in French, English and mixed speech. Experimental: maximum 40 seconds per dictation; longer recordings are rejected without truncation. First preparation may take several minutes; later starts reuse the cache."),
                 (crate::windows_npu::NEMOTRON_STREAM_MODEL_ID,
-                 "Nemotron 3.5 · Intel NPU · 10 min",
-                 "Local NPU dictation in French, English and mixed speech, up to 10 minutes. Text is inserted after recording stops. Context is preserved between audio fragments. Longer recordings are rejected without truncation."),
+                 "Nemotron 3.5 · Intel NPU · 60 min",
+                 "Local NPU dictation in French, English and mixed speech, up to 60 minutes. Text is inserted after recording stops. Recordings over 10 minutes are transcribed in several requests, cut at the quietest point; context is not carried across cuts. Longer recordings are rejected without truncation."),
             ] {
                 if !crate::windows_npu::nemotron_available_for(app_handle, id)
                     && !(crate::managed::enabled() && crate::managed::allows(id)) {
