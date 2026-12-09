@@ -86,7 +86,12 @@ fn nemotron_worker_for(app: &AppHandle, model_id: &str) -> Result<PathBuf, Strin
         nemotron_dir_for(app, model_id).map(|p| p.join("worker/nemotron-npu.exe"))
     }
 }
+/// Largest single request the NPU worker accepts.
 const MAX_AUDIO_SAMPLES: usize = 16_000 * 600;
+/// Longest dictation accepted overall; it is transcribed in several requests.
+const MAX_TOTAL_SAMPLES: usize = 16_000 * 3600;
+/// Look for a quiet cut point within this much audio before each request limit.
+const SPLIT_SEARCH_SAMPLES: usize = 16_000 * 40;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 static WORKER: OnceLock<Mutex<Option<Worker>>> = OnceLock::new();
@@ -457,23 +462,87 @@ pub fn transcribe(audio: &[f32], language: Option<&str>) -> Result<String, Strin
     if audio.is_empty() {
         return Ok(String::new());
     }
-    if audio.len() > MAX_AUDIO_SAMPLES || audio.iter().any(|x| !x.is_finite() || x.abs() > 1.01) {
-        return Err("NPU audio must be normalized 16 kHz PCM, at most 10 minutes".into());
+    if audio.len() > MAX_TOTAL_SAMPLES || audio.iter().any(|x| !x.is_finite() || x.abs() > 1.01) {
+        return Err("NPU audio must be normalized 16 kHz PCM, at most 60 minutes".into());
     }
     let mut guard = slot().lock().map_err(|_| "NPU worker lock poisoned")?;
-    let result = guard
-        .as_mut()
-        .ok_or("NPU model is not loaded")?
-        .transcribe(audio, language);
-    if result.is_err() {
-        *guard = None;
+    let worker = guard.as_mut().ok_or("NPU model is not loaded")?;
+    // The worker accepts a bounded request; longer dictations are cut at the
+    // quietest point near the limit and the texts are joined in order.
+    let mut texts = Vec::new();
+    let mut result = Ok(());
+    for chunk in split_at_silence(audio, worker.max_samples) {
+        match worker.transcribe(chunk, language) {
+            Ok(text) => {
+                let text = text.trim();
+                if !text.is_empty() {
+                    texts.push(text.to_owned());
+                }
+            }
+            Err(error) => {
+                result = Err(error);
+                break;
+            }
+        }
     }
-    result
+    if let Err(error) = result {
+        *guard = None;
+        return Err(error);
+    }
+    Ok(texts.join(" "))
+}
+
+/// Split `audio` into pieces of at most `limit` samples. Each cut is placed on
+/// the lowest-energy 100 ms frame within the last `SPLIT_SEARCH_SAMPLES` of the
+/// piece, so words are rarely cut in half. No audio is dropped.
+fn split_at_silence(audio: &[f32], limit: usize) -> Vec<&[f32]> {
+    const FRAME: usize = 1_600;
+    let mut pieces = Vec::new();
+    let mut rest = audio;
+    while rest.len() > limit {
+        let window_start = limit.saturating_sub(SPLIT_SEARCH_SAMPLES.min(limit / 2));
+        let mut cut = limit;
+        let mut lowest = f32::MAX;
+        let mut at = window_start;
+        while at + FRAME <= limit {
+            let energy: f32 = rest[at..at + FRAME].iter().map(|x| x * x).sum();
+            if energy < lowest {
+                lowest = energy;
+                cut = at + FRAME / 2;
+            }
+            at += FRAME;
+        }
+        let (head, tail) = rest.split_at(cut);
+        pieces.push(head);
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        pieces.push(rest);
+    }
+    pieces
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_audio_is_split_losslessly_at_the_quietest_frame() {
+        let limit = 16_000 * 600;
+        let mut audio = vec![0.5f32; limit + 16_000 * 65];
+        // Quiet gap 20 s before the limit.
+        for sample in &mut audio[limit - 16_000 * 20..limit - 16_000 * 20 + 3_200] {
+            *sample = 0.0;
+        }
+        let pieces = split_at_silence(&audio, limit);
+        assert_eq!(pieces.len(), 2);
+        assert!(pieces.iter().all(|p| p.len() <= limit));
+        assert_eq!(pieces.iter().map(|p| p.len()).sum::<usize>(), audio.len());
+        let cut = pieces[0].len();
+        assert!(cut > limit - 16_000 * 20 && cut < limit - 16_000 * 20 + 3_200);
+        assert_eq!(split_at_silence(&audio[..limit], limit).len(), 1);
+    }
+
     #[test]
     fn cancellation_interrupts_a_silent_worker() {
         let (_tx, rx) = mpsc::channel();
